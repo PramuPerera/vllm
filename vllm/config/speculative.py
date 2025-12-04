@@ -3,7 +3,7 @@
 
 import ast
 import hashlib
-from typing import TYPE_CHECKING, Any, Literal, get_args
+from typing import TYPE_CHECKING, Any, Literal, get_args, Optional
 
 from pydantic import Field, SkipValidation, model_validator
 from pydantic.dataclasses import dataclass
@@ -38,7 +38,7 @@ MTPModelTypes = Literal[
     "mtp",
     "pangu_ultra_moe_mtp",
 ]
-EagleModelTypes = Literal["eagle", "eagle3", MTPModelTypes]
+EagleModelTypes = Literal["eagle", "eagle3", "ngram-eagle", MTPModelTypes]
 SpeculativeMethod = Literal[
     "ngram",
     "medusa",
@@ -60,7 +60,10 @@ class SpeculativeConfig:
     num_speculative_tokens: int = Field(default=None, gt=0)
     """The number of speculative tokens, if provided. It will default to the
     number in the draft model config if present, otherwise, it is required."""
-    model: str | None = None
+    num_speculative_tokens_per_method: Optional[dict[str, int]] = None
+    """The number of speculative tokens for each method, if provided. Max of
+    the values will be used if `num_speculative_tokens` is not provided."""
+    model: Optional[str] = None
     """The name of the draft model, eagle head, or additional weights, if
     provided."""
     method: SpeculativeMethod | None = None
@@ -145,6 +148,14 @@ class SpeculativeConfig:
     """The minimum token probability for suffix decoding. Will only speculate
     tokens with estimated probability (based on frequency counts) greater than
     or equal to this value."""
+
+    # ngram-eagle decoding configuration
+    ngram_eagle_proposal_agreement_ratio: float = 0
+    """Minimum agreement required between eagle and ngram proposals for ngram 
+    proposals to be used. If set to 0, ngram proposals are used even when there
+    is no agreement. If set to 1, all ngram and eagle proposals needs to be in 
+    agreement to use ngram proposals.
+    """
 
     def compute_hash(self) -> str:
         """
@@ -236,7 +247,6 @@ class SpeculativeConfig:
         # will be detected automatically if possible. If the speculative method
         # can not be detected, it will be considered as the "draft_model" by
         # default.
-
         if self.method in get_args(MTPModelTypes) and self.method != "mtp":
             logger.warning(
                 "method `%s` is deprecated and replaced with mtp.", self.method
@@ -261,10 +271,31 @@ class SpeculativeConfig:
                 self.model = "ngram"
             elif self.method == "suffix":
                 self.model = "suffix"
+            elif self.method == "ngram-eagle":
+                pass
             else:
                 raise ValueError(
                     "num_speculative_tokens was provided but without speculative model."
                 )
+
+        # set num_speculative_tokens from num_speculative_tokens_per_method
+        # for methods like ngram-eagle
+        if self.num_speculative_tokens_per_method is not None:
+            assert all(
+                isinstance(v, int) and v > 0
+                for v in self.num_speculative_tokens_per_method.values()), (
+                    "All values in num_speculative_tokens_per_method must be "
+                    "positive integers.")
+            max_num_speculative_tokens = max(
+                self.num_speculative_tokens_per_method.values())
+            if self.num_speculative_tokens is None:
+                self.num_speculative_tokens = max_num_speculative_tokens
+            else:
+                assert self.num_speculative_tokens <= \
+                    max_num_speculative_tokens, (
+                    "num_speculative_tokens should be None or must be"
+                    " less than or equal to the "
+                    "max value in num_speculative_tokens_per_method.")
 
         # Automatically configure the method for ngram when "model" is used
         # instead of "method"
@@ -276,6 +307,8 @@ class SpeculativeConfig:
         if self.method in ("ngram", "[ngram]"):
             # Unified to "ngram" internally
             self.method = "ngram"
+
+        if self.method in ("ngram", "ngram-eagle"):
             # Set default values if not provided
             if self.prompt_lookup_min is None and self.prompt_lookup_max is None:
                 # TODO(woosuk): Tune these values. They are arbitrarily chosen.
@@ -313,7 +346,11 @@ class SpeculativeConfig:
         else:
             self.prompt_lookup_max = 0
             self.prompt_lookup_min = 0
-
+        # allow ngram-eagle to use this code block similar to eagle
+        if self.method not in ("ngram"):
+            if self.method != "ngram-eagle":
+                self.prompt_lookup_max = 0
+                self.prompt_lookup_min = 0
             if self.model is not None:
                 self.draft_model_config = ModelConfig(
                     model=self.model,
@@ -336,7 +373,7 @@ class SpeculativeConfig:
                 )
 
                 # Automatically detect the method
-                if self.method in ("eagle", "eagle3"):
+                if self.method in ('eagle', 'eagle3', 'ngram-eagle'):
                     pass
                 # examples:
                 # yuhuili/EAGLE-LLaMA3-Instruct-8B
@@ -380,7 +417,7 @@ class SpeculativeConfig:
                     )
 
                 # Replace hf_config for EAGLE draft_model
-                if self.method in ("eagle", "eagle3"):
+                if self.method in ("eagle", "eagle3", "ngram-eagle"):
                     from vllm.transformers_utils.configs import SpeculatorsConfig
                     from vllm.transformers_utils.configs.eagle import EAGLEConfig
 
@@ -595,6 +632,27 @@ class SpeculativeConfig:
                 "n_predict parameter."
             )
 
+        if self.method == "ngram-eagle":
+            assert self.num_speculative_tokens_per_method is not None, (
+                "num_speculative_tokens_per_method must be provided for "
+                "ngram-eagle method.")
+            assert "ngram" in self.num_speculative_tokens_per_method, (
+                "num_speculative_tokens_per_method must contain ngram key for "
+                "ngram-eagle method.")
+            assert "eagle" in self.num_speculative_tokens_per_method, (
+                "num_speculative_tokens_per_method must contain eagle key for "
+                "ngram-eagle method.")
+            ngram_speculative_tokens = \
+                self.num_speculative_tokens_per_method["ngram"]
+            eagle_speculative_tokens = \
+                self.num_speculative_tokens_per_method["eagle"]
+            if self.num_speculative_tokens != \
+                    max(ngram_speculative_tokens, eagle_speculative_tokens):
+                raise ValueError(
+                    "num_speculative_tokens must be the max value in "
+                    "num_speculative_tokens_per_method for ngram-eagle method."
+                )
+
         if self.num_speculative_tokens <= 0:
             raise ValueError(
                 "Expected num_speculative_tokens to be greater "
@@ -630,7 +688,10 @@ class SpeculativeConfig:
         return self
 
     def use_eagle(self) -> bool:
-        return self.method in ("eagle", "eagle3", "mtp")
+        return self.method in ("eagle", "eagle3", "ngram-eagle", "mtp")
+
+    def use_ngram(self) -> bool:
+        return self.method == "ngram" or self.method == "ngram-eagle"
 
     def __repr__(self) -> str:
         method = self.method

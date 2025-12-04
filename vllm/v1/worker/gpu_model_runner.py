@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from copy import copy, deepcopy
 from functools import reduce
 from itertools import product
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeAlias, cast, Callable
 
 import numpy as np
 import torch
@@ -364,18 +364,22 @@ class GPUModelRunner(
         # NOTE(Jiayi): currently we put the entire draft model on
         # the last PP rank. This is not ideal if there are many
         # layers in the draft model.
+        found_draft = False
         if self.speculative_config and get_pp_group().is_last_rank:
             self.drafter: (
                 NgramProposer | SuffixDecodingProposer | EagleProposer | MedusaProposer
             )
-            if self.speculative_config.method == "ngram":
-                self.drafter = NgramProposer(self.vllm_config)
+            if self.speculative_config.method == "ngram-eagle":
+                self.drafter_ngram = NgramProposer(self.vllm_config)
+                self.drafter_eagle = EagleProposer(self.vllm_config, self.device, self)
+            elif self.speculative_config.method == "ngram":
+                self.drafter_ngram = NgramProposer(self.vllm_config)
             elif self.speculative_config.method == "suffix":
                 self.drafter = SuffixDecodingProposer(self.vllm_config)
             elif self.speculative_config.use_eagle():
-                self.drafter = EagleProposer(self.vllm_config, self.device, self)
+                self.drafter_eagle = EagleProposer(self.vllm_config, self.device, self)
                 if self.speculative_config.method == "eagle3":
-                    self.use_aux_hidden_state_outputs = True
+                    self.use_aux_hidden_state_outputs = True    
             elif self.speculative_config.method == "medusa":
                 self.drafter = MedusaProposer(
                     vllm_config=self.vllm_config, device=self.device
@@ -1548,9 +1552,11 @@ class GPUModelRunner(
                 dcp_local_seq_lens_cpu=dcp_local_seq_lens_cpu,
             )
 
-            if self.speculative_config and spec_decode_common_attn_metadata is None:
-                if isinstance(self.drafter, EagleProposer):
-                    if self.drafter.attn_layer_names[0] in kv_cache_group.layer_names:
+            if (self.speculative_config
+                    and spec_decode_common_attn_metadata is None):
+                if self.speculative_config.use_eagle()  and isinstance(self.drafter_eagle, EagleProposer):
+                    if (self.drafter_eagle.attn_layer_names[0]
+                            in kv_cache_group.layer_names):
                         spec_decode_common_attn_metadata = common_attn_metadata
                 else:
                     spec_decode_common_attn_metadata = common_attn_metadata
@@ -2917,10 +2923,12 @@ class GPUModelRunner(
 
         self.input_batch.prev_sampled_token_ids = None
 
-        def propose_draft_token_ids(sampled_token_ids):
+        def propose_draft_token_ids(
+            sampled_token_ids: torch.Tensor | list[np.ndarray], draft_token_proposer_function: Callable[..., Any]
+        ) -> None:
             assert spec_decode_common_attn_metadata is not None
             with record_function_or_nullcontext("gpu_model_runner: draft"):
-                self._draft_token_ids = self.propose_draft_token_ids(
+                return draft_token_proposer_function(
                     scheduler_output,
                     sampled_token_ids,
                     self.input_batch.sampling_metadata,
@@ -2930,13 +2938,11 @@ class GPUModelRunner(
                     spec_decode_metadata,
                     spec_decode_common_attn_metadata,
                 )
-
         spec_config = self.speculative_config
-        use_padded_batch_for_eagle = (
-            spec_config is not None
-            and spec_config.use_eagle()
-            and not spec_config.disable_padded_drafter_batch
-        )
+        use_padded_batch_for_eagle = self.speculative_config and \
+            self.speculative_config.use_eagle() and \
+            not self.speculative_config.disable_padded_drafter_batch and \
+            not self.speculative_config.method == 'ngram'
         effective_drafter_max_model_len = self.max_model_len
         if effective_drafter_max_model_len is None:
             effective_drafter_max_model_len = self.model_config.max_model_len
@@ -2952,18 +2958,19 @@ class GPUModelRunner(
             spec_decode_common_attn_metadata.max_seq_len + self.num_spec_tokens
             <= effective_drafter_max_model_len
         )
+        model_based_draft_token_ids, non_model_based_draft_token_ids = None, None
         if use_padded_batch_for_eagle:
             assert self.speculative_config is not None
-            assert isinstance(self.drafter, EagleProposer)
+            assert isinstance(self.drafter_eagle, EagleProposer)
             sampled_token_ids = sampler_output.sampled_token_ids
             if input_fits_in_drafter:
                 # EAGLE speculative decoding can use the GPU sampled tokens
                 # as inputs, and does not need to wait for bookkeeping to finish.
-                propose_draft_token_ids(sampled_token_ids)
+                model_based_draft_token_ids = propose_draft_token_ids(sampled_token_ids, self.propose_model_based_token_ids)
             elif self.valid_sampled_token_count_event is not None:
                 assert spec_decode_common_attn_metadata is not None
                 next_token_ids, valid_sampled_tokens_count = (
-                    self.drafter.prepare_next_token_ids_padded(
+                    self.drafter_eagle.prepare_next_token_ids_padded(
                         spec_decode_common_attn_metadata,
                         sampled_token_ids,
                         self.requests,
@@ -2995,14 +3002,16 @@ class GPUModelRunner(
             )
 
         if (
-            self.speculative_config
-            and not use_padded_batch_for_eagle
-            and input_fits_in_drafter
+            self.speculative_config and input_fits_in_drafter
         ):
             # ngram and other speculative decoding methods use the sampled
             # tokens on the CPU, so they are run after bookkeeping.
-            propose_draft_token_ids(valid_sampled_token_ids)
-
+            if not use_padded_batch_for_eagle and self.speculative_config.method in ['eagle', 'eagle3']:
+                # tokens on CPU case is internally handled in this funtion
+                model_based_draft_token_ids = propose_draft_token_ids(valid_sampled_token_ids, self.propose_model_based_token_ids)
+            non_model_based_draft_token_ids = propose_draft_token_ids(valid_sampled_token_ids, self.propose_non_model_based_token_ids)
+        if self.speculative_config:
+            self.combine_multiple_draft_proposals(model_based_draft_token_ids, non_model_based_draft_token_ids)
         with record_function_or_nullcontext("gpu_model_runner: eplb"):
             self.eplb_step()
         with record_function_or_nullcontext("gpu_model_runner: ModelRunnerOutput"):
@@ -3087,7 +3096,7 @@ class GPUModelRunner(
         self.valid_sampled_token_count_event.synchronize()
         return counts_cpu[: prev_sampled_token_ids.shape[0]].tolist()
 
-    def propose_draft_token_ids(
+    def propose_model_based_token_ids(
         self,
         scheduler_output: "SchedulerOutput",
         sampled_token_ids: torch.Tensor | list[list[int]],
@@ -3099,23 +3108,8 @@ class GPUModelRunner(
         common_attn_metadata: CommonAttentionMetadata,
     ) -> list[list[int]] | torch.Tensor:
         num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
-        spec_config = self.speculative_config
-        assert spec_config is not None
-        if spec_config.method == "ngram":
-            assert isinstance(sampled_token_ids, list)
-            assert isinstance(self.drafter, NgramProposer)
-            draft_token_ids = self.drafter.propose(
-                sampled_token_ids,
-                self.input_batch.req_ids,
-                self.input_batch.num_tokens_no_spec,
-                self.input_batch.token_ids_cpu,
-                self.input_batch.spec_decode_unsupported_reqs,
-            )
-        elif spec_config.method == "suffix":
-            assert isinstance(sampled_token_ids, list)
-            assert isinstance(self.drafter, SuffixDecodingProposer)
-            draft_token_ids = self.drafter.propose(self.input_batch, sampled_token_ids)
-        elif spec_config.method == "medusa":
+        draft_token_ids = None
+        if self.speculative_config.method == "medusa":
             assert isinstance(sampled_token_ids, list)
             assert isinstance(self.drafter, MedusaProposer)
 
@@ -3140,23 +3134,18 @@ class GPUModelRunner(
                 target_hidden_states=hidden_states,
                 sampling_metadata=sampling_metadata,
             )
-        elif spec_config.use_eagle():
-            assert isinstance(self.drafter, EagleProposer)
+        spec_config = self.speculative_config
+        if self.speculative_config.use_eagle():
+            assert isinstance(self.drafter_eagle, EagleProposer)
 
             if spec_config.disable_padded_drafter_batch:
                 # When padded-batch is disabled, the sampled_token_ids should be
                 # the cpu-side list[list[int]] of valid sampled tokens for each
                 # request, with invalid requests having empty lists.
-                assert isinstance(sampled_token_ids, list), (
-                    "sampled_token_ids should be a python list when"
-                    "padded-batch is disabled."
-                )
-                next_token_ids = self.drafter.prepare_next_token_ids_cpu(
-                    sampled_token_ids,
-                    self.requests,
-                    self.input_batch,
-                    scheduler_output.num_scheduled_tokens,
-                )
+                assert isinstance(sampled_token_ids, list), ("sampled_token_ids should be a python list when padded-batch is disabled.")
+                next_token_ids = self.drafter_eagle.prepare_next_token_ids_cpu(
+                    sampled_token_ids, self.requests, self.input_batch,
+                    scheduler_output.num_scheduled_tokens)
             else:
                 # When using padded-batch, the sampled_token_ids should be
                 # the gpu tensor of sampled tokens for each request, of shape
@@ -3164,10 +3153,9 @@ class GPUModelRunner(
                 # value -1.
                 assert isinstance(sampled_token_ids, torch.Tensor), (
                     "sampled_token_ids should be a torch.Tensor when"
-                    "padded-batch is enabled."
-                )
-                next_token_ids, valid_sampled_tokens_count = (
-                    self.drafter.prepare_next_token_ids_padded(
+                    "padded-batch is enabled.")
+                next_token_ids, valid_sampled_tokens_count = \
+                    self.drafter_eagle.prepare_next_token_ids_padded(
                         common_attn_metadata,
                         sampled_token_ids,
                         self.requests,
@@ -3175,7 +3163,6 @@ class GPUModelRunner(
                         self.discard_request_indices.gpu,
                         self.num_discarded_requests,
                     )
-                )
                 self._copy_valid_sampled_token_count(
                     next_token_ids, valid_sampled_tokens_count
                 )
@@ -3195,19 +3182,19 @@ class GPUModelRunner(
             else:
                 if spec_config.disable_padded_drafter_batch:
                     token_indices_to_sample = None
-                    common_attn_metadata, token_indices = self.drafter.prepare_inputs(
-                        common_attn_metadata,
-                        sampled_token_ids,
-                        spec_decode_metadata.num_draft_tokens,
-                    )
+                    common_attn_metadata, token_indices =\
+                        self.drafter_eagle.prepare_inputs(
+                            common_attn_metadata,
+                            sampled_token_ids,
+                            spec_decode_metadata.num_draft_tokens)
                 else:
-                    common_attn_metadata, token_indices, token_indices_to_sample = (
-                        self.drafter.prepare_inputs_padded(
+                    common_attn_metadata, token_indices, \
+                        token_indices_to_sample =\
+                        self.drafter_eagle.prepare_inputs_padded(
                             common_attn_metadata,
                             spec_decode_metadata,
                             valid_sampled_tokens_count,
                         )
-                    )
 
                 target_token_ids = self.input_ids.gpu[token_indices]
                 target_positions = self._get_positions(token_indices)
@@ -3227,7 +3214,7 @@ class GPUModelRunner(
             else:
                 mm_embed_inputs = None
 
-            draft_token_ids = self.drafter.propose(
+            draft_token_ids = self.drafter_eagle.propose(
                 target_token_ids=target_token_ids,
                 target_positions=target_positions,
                 target_hidden_states=target_hidden_states,
@@ -3237,7 +3224,65 @@ class GPUModelRunner(
                 common_attn_metadata=common_attn_metadata,
                 mm_embed_inputs=mm_embed_inputs,
             )
+        return draft_token_ids
 
+    def combine_multiple_draft_proposals(self, model_based_draft_token_ids, non_model_based_draft_token_ids):
+        if self.speculative_config.method == "ngram-eagle":
+            self._draft_token_ids = model_based_draft_token_ids
+            assert non_model_based_draft_token_ids is not None, "ngram proposer failed"
+            assert model_based_draft_token_ids is not None, "eagle proposer failed"
+            # eagle draft is torch but we need list
+            model_based_draft_token_ids = model_based_draft_token_ids.tolist()
+            draft_token_ids = []
+
+            # combine ngram and eagle drafts
+            # prefer ngram drafts when available
+            # choose eagle drafts when ngram drafts are empty
+            for bid in range(len(non_model_based_draft_token_ids)):
+                if len(non_model_based_draft_token_ids[bid]) and len(non_model_based_draft_token_ids[bid]) >= len(model_based_draft_token_ids[bid]):
+                    agreement_vector = [1 if non_model_based_draft_token_ids[bid][i]==model_based_draft_token_ids[bid][i] else 0 for i in range(len(model_based_draft_token_ids[bid]))]
+                    # Verify ngram proposals using Eagle proposals. We only use ngram proposals when there is sufficient agreement
+                    if sum(agreement_vector)/len(agreement_vector) >= self.speculative_config.ngram_eagle_proposal_agreement_ratio:
+                        draft_token_ids.append(non_model_based_draft_token_ids[bid])
+                    else:
+                        draft_token_ids.append(model_based_draft_token_ids[bid])
+                else:
+                    draft_token_ids.append(model_based_draft_token_ids[bid])
+            self._draft_token_ids = draft_token_ids
+        elif model_based_draft_token_ids is not None:
+            self._draft_token_ids = model_based_draft_token_ids
+        elif non_model_based_draft_token_ids is not None:
+            self._draft_token_ids = non_model_based_draft_token_ids
+
+
+    def propose_non_model_based_token_ids(
+        self,
+        scheduler_output: "SchedulerOutput",
+        sampled_token_ids: torch.Tensor | list[np.ndarray],
+        sampling_metadata: SamplingMetadata,
+        hidden_states: torch.Tensor,
+        sample_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        spec_decode_metadata: SpecDecodeMetadata | None,
+        common_attn_metadata: CommonAttentionMetadata,
+    ) -> torch.Tensor | list[list[int]]:
+        num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
+        draft_token_ids = None
+        if self.speculative_config.method == "ngram" \
+            or self.speculative_config.method == "ngram-eagle":
+            assert isinstance(sampled_token_ids, list)
+            assert isinstance(self.drafter_ngram, NgramProposer)
+            draft_token_ids = self.drafter_ngram.propose(
+                sampled_token_ids,
+                self.input_batch.req_ids,
+                self.input_batch.num_tokens_no_spec,
+                self.input_batch.token_ids_cpu,
+                self.input_batch.spec_decode_unsupported_reqs,
+            )
+        elif self.speculative_config.method == "suffix":
+            assert isinstance(sampled_token_ids, list)
+            assert isinstance(self.drafter, SuffixDecodingProposer)
+            draft_token_ids = self.drafter.propose(self.input_batch, sampled_token_ids)
         return draft_token_ids
 
     def update_config(self, overrides: dict[str, Any]) -> None:
@@ -3316,6 +3361,10 @@ class GPUModelRunner(
                         rank_mapping,
                     )
                     eplb_models += 1
+
+            if hasattr(self, "drafter_eagle"):
+                logger.info("Loading eagle drafter model...")
+                self.drafter_eagle.load_model(self.model)
 
             if self.use_aux_hidden_state_outputs:
                 if not supports_eagle3(self.get_model()):
@@ -3875,7 +3924,7 @@ class GPUModelRunner(
                 hidden_states = outputs
 
             if self.speculative_config and self.speculative_config.use_eagle():
-                assert isinstance(self.drafter, EagleProposer)
+                assert isinstance(self.drafter_eagle, EagleProposer)
                 use_cudagraphs = (
                     cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE
                     and not self.speculative_config.enforce_eager
@@ -3888,10 +3937,11 @@ class GPUModelRunner(
                 if self.compilation_config.cudagraph_specialize_lora and activate_lora:
                     use_cudagraphs = False
 
-                self.drafter.dummy_run(
+                self.drafter_eagle.dummy_run(
                     num_tokens,
                     use_cudagraphs=use_cudagraphs,
                 )
+
 
         # This is necessary to avoid blocking DP.
         # For dummy runs, we typically skip EPLB since we don't have any real
@@ -5044,10 +5094,10 @@ class GPUModelRunner(
         )
 
         if self.speculative_config and self.speculative_config.use_eagle():
-            assert isinstance(self.drafter, EagleProposer)
+            assert isinstance(self.drafter_eagle, EagleProposer)
             # validate all draft model layers belong to the same kv cache
             # group
-            self.drafter.validate_same_kv_cache_group(kv_cache_config)
+            self.drafter_eagle.validate_same_kv_cache_group(kv_cache_config)
 
         if has_kv_transfer_group():
             kv_transfer_group = get_kv_transfer_group()
@@ -5142,6 +5192,8 @@ class GPUModelRunner(
         # forward loop, this has caused perf issue for a disagg
         # setup.
         pinned = self.sampled_token_ids_pinned_cpu[: sampled_token_ids.shape[0]]
+
+
         pinned.copy_(sampled_token_ids, non_blocking=True)
         self.transfer_event.record()
         self.transfer_event.synchronize()
